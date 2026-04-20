@@ -1,0 +1,330 @@
+"""
+FastAPI orchestrator — scan scheduling, report endpoints, GLM-4.7 analysis.
+"""
+
+import asyncio
+import json
+import os
+import re
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from dotenv import load_dotenv
+from fastapi import BackgroundTasks, FastAPI
+from neo4j import AsyncDriver
+from openai import AsyncOpenAI
+
+from app.analyzer import (
+    calculate_spi,
+    extract_snapshot_from_html,
+    get_eta_gap,
+    get_legislative_evidence,
+    get_restock_priority,
+    get_spi_time_series,
+    verify_warehouse_isolation,
+)
+from app.models import (
+    CREATE_SNAPSHOT,
+    LINK_ZIP_TO_WAREHOUSE,
+    UPSERT_PRODUCT,
+    UPSERT_WAREHOUSE,
+    UPSERT_ZIPCODE,
+    get_driver,
+    init_schema,
+)
+from app.products import PRODUCTS, ZIP_CODES
+from app.scraper import BrightDataScraper, preprocess_html
+
+load_dotenv()
+
+
+# ── GLM-4.7 client (for policy report endpoints) ─────────────────────────────
+
+def _get_llm_client() -> AsyncOpenAI:
+    return AsyncOpenAI(
+        api_key=os.environ["ZHIPU_API_KEY"],
+        base_url="https://open.bigmodel.cn/api/paas/v4/",
+    )
+
+
+def _strip_think_tags(text: str) -> str:
+    """
+    DeepSeek R1 wraps chain-of-thought in <think>...</think>.
+    Remove it before JSON parsing — leaving it causes json.loads to crash.
+    """
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+
+
+async def _llm_analyze(prompt: str) -> dict:
+    """Call DeepSeek R1 and return parsed JSON, stripping <think> blocks."""
+    client = _get_llm_client()
+    model = os.environ.get("MODEL_NAME", "deepseek-reasoner")
+
+    response = await client.chat.completions.create(
+        model=model,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "You are a public policy analyst specializing in algorithmic pricing discrimination. "
+                    "Always respond with valid JSON only — no markdown fences, no extra text."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0,
+    )
+
+    raw = response.choices[0].message.content or ""
+    clean = _strip_think_tags(raw)
+
+    # Strip accidental markdown code fences
+    clean = re.sub(r"^```(?:json)?\s*", "", clean)
+    clean = re.sub(r"\s*```$", "", clean)
+
+    try:
+        return json.loads(clean)
+    except json.JSONDecodeError:
+        return {"raw_response": clean, "parse_error": "LLM did not return valid JSON"}
+
+
+# ── App state ────────────────────────────────────────────────────────────────
+
+driver: AsyncDriver | None = None
+scheduler = AsyncIOScheduler()
+scraper = BrightDataScraper()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global driver
+    driver = get_driver()
+    await init_schema(driver)
+    await _seed_static_nodes()
+
+    scheduler.add_job(
+        _run_full_scan,
+        trigger="interval",
+        hours=4,
+        id="full_scan",
+        replace_existing=True,
+    )
+    scheduler.start()
+    yield
+    scheduler.shutdown()
+    await driver.close()
+
+
+app = FastAPI(
+    title="Shadow Price Monitor",
+    description="Algorithmic bias detection — Bay Area zip code pricing equity",
+    lifespan=lifespan,
+)
+
+
+# ── Seed static graph nodes ──────────────────────────────────────────────────
+
+async def _seed_static_nodes() -> None:
+    async with driver.session() as session:
+        for zip_code, meta in ZIP_CODES.items():
+            await session.run(UPSERT_ZIPCODE, zip=zip_code, **meta)
+        for p in PRODUCTS:
+            await session.run(
+                UPSERT_PRODUCT,
+                asin=p.asin,
+                name=p.name,
+                category=p.category,
+                policy_priority=p.policy_priority,
+            )
+
+
+# ── Core scan logic ──────────────────────────────────────────────────────────
+
+async def _scan_product(asin: str, scan_id: str) -> tuple[list, list]:
+    zip_list = list(ZIP_CODES.keys())
+
+    # Step 1: fetch raw HTML from Bright Data (serial, human-paced)
+    raw_fetches = await scraper.fetch_all_zips(asin, zip_list, scan_id)
+
+    # Step 2: GLM-4.7 parses each HTML blob into a structured snapshot
+    snapshots = []
+    for fetch in raw_fetches:
+        if fetch.error:
+            from app.scraper import ProductSnapshot
+            snap = ProductSnapshot(
+                asin=fetch.asin, zip_code=fetch.zip_code,
+                scan_id=fetch.scan_id, timestamp=fetch.timestamp,
+                error=fetch.error,
+            )
+        else:
+            clean_html = preprocess_html(fetch.html)
+            snap = await extract_snapshot_from_html(
+                html=clean_html,
+                asin=fetch.asin,
+                zip_code=fetch.zip_code,
+                scan_id=fetch.scan_id,
+                timestamp=fetch.timestamp,
+                verified_ip=fetch.verified_ip,
+                request_id=fetch.request_id,
+            )
+        snapshots.append(snap)
+
+    low_snaps = [s for s in snapshots if s.zip_code == "94601"]
+    high_snaps = [s for s in snapshots if s.zip_code == "94704"]
+    isolation = await verify_warehouse_isolation(low_snaps, high_snaps)
+
+    async with driver.session() as session:
+        for snap in snapshots:
+            if snap.error:
+                continue
+            if snap.warehouse_indicator:
+                await session.run(UPSERT_WAREHOUSE, indicator=snap.warehouse_indicator[:120])
+                await session.run(
+                    LINK_ZIP_TO_WAREHOUSE,
+                    zip=snap.zip_code,
+                    indicator=snap.warehouse_indicator[:120],
+                )
+            await session.run(
+                CREATE_SNAPSHOT,
+                zip=snap.zip_code,
+                asin=snap.asin,
+                price=snap.price,
+                offer_type=snap.offer_type,
+                seller_name=snap.seller_name,
+                eta=snap.eta,
+                availability=snap.availability,
+                is_prime=snap.is_prime,
+                unit_price=snap.unit_price,
+                warehouse_indicator=snap.warehouse_indicator,
+                timestamp=snap.timestamp,
+                scan_id=snap.scan_id,
+            )
+
+    return snapshots, isolation
+
+
+async def _run_full_scan() -> str:
+    scan_id = str(uuid.uuid4())
+    # Products scanned serially — Bright Data already enforces human-paced delays
+    # per zip inside fetch_all_zips; parallel product scans would stack those delays
+    # and risk triggering Amazon's cross-session bot detection.
+    for product in PRODUCTS:
+        await _scan_product(product.asin, scan_id)
+    return scan_id
+
+
+# ── API endpoints ────────────────────────────────────────────────────────────
+
+@app.post("/scan/sync", summary="Trigger immediate full scan across all zip codes")
+async def scan_sync(background_tasks: BackgroundTasks):
+    scan_id = str(uuid.uuid4())
+    background_tasks.add_task(_run_full_scan)
+    return {"status": "scan_started", "scan_id": scan_id, "products": len(PRODUCTS)}
+
+
+@app.post("/scan/product/{asin}", summary="Scan a single ASIN across all zip codes")
+async def scan_single(asin: str, background_tasks: BackgroundTasks):
+    scan_id = str(uuid.uuid4())
+    background_tasks.add_task(_scan_product, asin, scan_id)
+    return {"status": "scan_started", "scan_id": scan_id, "asin": asin}
+
+
+@app.get("/report/spi", summary="Survival Premium Index — core policy evidence")
+async def report_spi():
+    results = await calculate_spi(driver)
+    flagged = [r for r in results if r.spi_pct >= 5]
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "zip_low_income": "94601 (Oakland)",
+        "zip_high_income": "94704 (Berkeley)",
+        "total_products_analyzed": len(results),
+        "flagged_above_5pct": len(flagged),
+        "results": [vars(r) for r in results],
+    }
+
+
+@app.get("/report/eta-gap", summary="Delivery equity — ETA disparity by zip code")
+async def report_eta_gap():
+    data = await get_eta_gap(driver)
+    return {"generated_at": datetime.now(timezone.utc).isoformat(), "results": data}
+
+
+@app.get("/report/restock-priority", summary="Restock priority — who goes OOS first")
+async def report_restock():
+    data = await get_restock_priority(driver)
+    return {"generated_at": datetime.now(timezone.utc).isoformat(), "results": data}
+
+
+@app.get("/report/spi-timeseries", summary="SPI over time — detect end-of-month spikes")
+async def report_spi_timeseries():
+    data = await get_spi_time_series(driver)
+    return {"generated_at": datetime.now(timezone.utc).isoformat(), "results": data}
+
+
+@app.get("/report/ai-summary", summary="DeepSeek R1 policy analysis of current SPI data")async def report_ai_summary():
+    results = await calculate_spi(driver)
+    flagged = [vars(r) for r in results if r.spi_pct >= 5]
+
+    if not flagged:
+        return {"summary": "No products flagged above 5% SPI threshold yet. Run a scan first."}
+
+    prompt = f"""
+Analyze the following Amazon pricing data comparing low-income zip code 94601 (Oakland)
+vs high-income zip code 94704 (Berkeley). These products share the same fulfillment center.
+
+Data:
+{json.dumps(flagged, indent=2)}
+
+Return a JSON object with these keys:
+- "headline": one sentence suitable for a policy brief title
+- "key_findings": list of 3 bullet-point strings
+- "policy_recommendation": one paragraph recommending legislative action
+- "severity": one of ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+"""
+    return await _llm_analyze(prompt)
+
+
+@app.get("/report/legislative-brief", summary="Feature 14 — DeepSeek R1 Legislative Hearing Brief")
+async def report_legislative_brief():
+    evidence = await get_legislative_evidence(driver)
+
+    if not evidence:
+        return {
+            "status": "insufficient_data",
+            "message": "No same-warehouse 1P price gaps found yet. Run /scan/sync first.",
+        }
+
+    prompt = f"""
+# [Legislative Analysis Directive]
+
+**Context:** You are acting as a Chief Policy Advisor for a California State Senator.
+You have been handed a "Causal Evidence Bundle" from the Shadow Price Monitoring System.
+
+**Objective:** Transform the raw JSON data into a "Legislative Hearing Brief" targeting
+algorithmic price discrimination in the Bay Area.
+
+**Input Evidence Bundle:**
+{json.dumps(evidence, indent=2, default=str)}
+
+**Report Constraints:**
+1. Focus on Causal Proof: Emphasize that price disparities exist WITHIN THE SAME
+   FULFILLMENT CENTER (identical warehouse_indicator). This eliminates logistics cost
+   as a confounding variable and establishes algorithmic intent.
+2. Policy Terminology: Use "The Poverty Premium", "Algorithmic Redlining", and
+   "Predatory Pricing" where appropriate.
+3. Legal Linkage: Reference California SB-478 Consumer Protection violation.
+4. Output Format: Strictly valid JSON with exactly these keys:
+   - "brief_header": string — formal title of the legislative brief
+   - "causal_proof_statement": string — one paragraph establishing causal evidence
+   - "flagged_commodities": list of objects with keys [asin, product_name, spillover_index_pct, policy_risk_level]
+   - "legislative_recommendation": string — specific proposed legislative action
+   - "urgency_rating": one of ["ROUTINE", "PRIORITY", "URGENT", "EMERGENCY"]
+"""
+    return await _llm_analyze(prompt)
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "timestamp": datetime.now(timezone.utc).isoformat()}

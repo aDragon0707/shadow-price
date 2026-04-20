@@ -1,0 +1,1 @@
+touch /tmp/shadow-price-monitor/app/__init__.py
