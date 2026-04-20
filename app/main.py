@@ -28,6 +28,7 @@ from app.analyzer import (
 from app.models import (
     CREATE_SNAPSHOT,
     LINK_ZIP_TO_WAREHOUSE,
+    PRICE_HISTORY_STATS,
     UPSERT_PRODUCT,
     UPSERT_WAREHOUSE,
     UPSERT_ZIPCODE,
@@ -50,17 +51,12 @@ def _get_llm_client() -> AsyncOpenAI:
 
 
 def _strip_think_tags(text: str) -> str:
-    """
-    DeepSeek R1 wraps chain-of-thought in <think>...</think>.
-    Remove it before JSON parsing — leaving it causes json.loads to crash.
-    """
     return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
 
 
 async def _llm_analyze(prompt: str) -> dict:
-    """Call DeepSeek R1 and return parsed JSON, stripping <think> blocks."""
     client = _get_llm_client()
-    model = os.environ.get("MODEL_NAME", "deepseek-reasoner")
+    model = os.environ.get("GLM_MODEL", "glm-4.7")
 
     response = await client.chat.completions.create(
         model=model,
@@ -79,8 +75,6 @@ async def _llm_analyze(prompt: str) -> dict:
 
     raw = response.choices[0].message.content or ""
     clean = _strip_think_tags(raw)
-
-    # Strip accidental markdown code fences
     clean = re.sub(r"^```(?:json)?\s*", "", clean)
     clean = re.sub(r"\s*```$", "", clean)
 
@@ -143,23 +137,47 @@ async def _seed_static_nodes() -> None:
 # ── Core scan logic ──────────────────────────────────────────────────────────
 
 async def _scan_product(asin: str, scan_id: str) -> tuple[list, list]:
+    import logging
+    from app.scraper import ProductSnapshot
+
+    log = logging.getLogger(__name__)
     zip_list = list(ZIP_CODES.keys())
 
-    # Step 1: fetch raw HTML from Bright Data (serial, human-paced)
-    raw_fetches = await scraper.fetch_all_zips(asin, zip_list, scan_id)
+    # ── Coordinator: fetch (errors are non-fatal) ────────────────────────────
+    try:
+        raw_fetches = await scraper.fetch_all_zips(asin, zip_list, scan_id)
+    except Exception as exc:
+        log.error("fetch_all_zips failed asin=%s scan=%s: %s", asin, scan_id, exc)
+        return [], []
 
-    # Step 2: GLM-4.7 parses each HTML blob into a structured snapshot
-    snapshots = []
+    snapshots: list[ProductSnapshot] = []
+
     for fetch in raw_fetches:
+        # ── Reviewer: propagate fetch-level errors without GLM call ─────────
         if fetch.error:
-            from app.scraper import ProductSnapshot
-            snap = ProductSnapshot(
+            log.warning("fetch error asin=%s zip=%s: %s", asin, fetch.zip_code, fetch.error)
+            snapshots.append(ProductSnapshot(
                 asin=fetch.asin, zip_code=fetch.zip_code,
                 scan_id=fetch.scan_id, timestamp=fetch.timestamp,
                 error=fetch.error,
-            )
-        else:
-            clean_html = preprocess_html(fetch.html)
+            ))
+            continue
+
+        # ── Reviewer: Pre-LLM HTML audit — zip must be visible in DOM ───────
+        clean_html = preprocess_html(fetch.html)
+        if fetch.zip_code not in clean_html:
+            msg = "ZipCode Verification Failed"
+            log.warning("%s asin=%s zip=%s", msg, asin, fetch.zip_code)
+            fetch.error = msg
+            snapshots.append(ProductSnapshot(
+                asin=fetch.asin, zip_code=fetch.zip_code,
+                scan_id=fetch.scan_id, timestamp=fetch.timestamp,
+                error=msg,
+            ))
+            continue
+
+        # ── Executor: GLM extraction ─────────────────────────────────────────
+        try:
             snap = await extract_snapshot_from_html(
                 html=clean_html,
                 asin=fetch.asin,
@@ -169,49 +187,150 @@ async def _scan_product(asin: str, scan_id: str) -> tuple[list, list]:
                 verified_ip=fetch.verified_ip,
                 request_id=fetch.request_id,
             )
+        except Exception as exc:
+            log.error("extract failed asin=%s zip=%s: %s", asin, fetch.zip_code, exc)
+            snapshots.append(ProductSnapshot(
+                asin=fetch.asin, zip_code=fetch.zip_code,
+                scan_id=fetch.scan_id, timestamp=fetch.timestamp,
+                error=f"extract_error: {exc}",
+            ))
+            continue
+
         snapshots.append(snap)
 
-    low_snaps = [s for s in snapshots if s.zip_code == "94601"]
-    high_snaps = [s for s in snapshots if s.zip_code == "94704"]
-    isolation = await verify_warehouse_isolation(low_snaps, high_snaps)
+    # ── Reviewer: warehouse isolation (best-effort, non-fatal) ───────────────
+    try:
+        low_snaps  = [s for s in snapshots if s.zip_code == "94601"]
+        high_snaps = [s for s in snapshots if s.zip_code == "94704"]
+        isolation  = await verify_warehouse_isolation(low_snaps, high_snaps)
+    except Exception as exc:
+        log.error("warehouse isolation failed asin=%s: %s", asin, exc)
+        isolation = []
 
+    # ── Graph write: 2σ anomaly gate before every Neo4j write ────────────────
     async with driver.session() as session:
         for snap in snapshots:
-            if snap.error:
+            if snap.error or snap.price is None:
+                log.debug("skipping impure snapshot asin=%s zip=%s error=%s price=%s",
+                          snap.asin, snap.zip_code, snap.error, snap.price)
                 continue
-            if snap.warehouse_indicator:
-                await session.run(UPSERT_WAREHOUSE, indicator=snap.warehouse_indicator[:120])
-                await session.run(
-                    LINK_ZIP_TO_WAREHOUSE,
-                    zip=snap.zip_code,
-                    indicator=snap.warehouse_indicator[:120],
+
+            # ── Reviewer-Anomaly: query historical μ/σ (30-day sliding window) ─
+            try:
+                stats_result = await session.run(
+                    PRICE_HISTORY_STATS, asin=snap.asin, zip=snap.zip_code
                 )
-            await session.run(
-                CREATE_SNAPSHOT,
-                zip=snap.zip_code,
-                asin=snap.asin,
-                price=snap.price,
-                offer_type=snap.offer_type,
-                seller_name=snap.seller_name,
-                eta=snap.eta,
-                availability=snap.availability,
-                is_prime=snap.is_prime,
-                unit_price=snap.unit_price,
-                warehouse_indicator=snap.warehouse_indicator,
-                timestamp=snap.timestamp,
-                scan_id=snap.scan_id,
-            )
+                stats = await stats_result.single()
+                n     = stats["n"]     if stats else 0
+                mu    = stats["mu"]    if stats else None
+                sigma = stats["sigma"] if stats else None
+            except Exception as exc:
+                log.warning("history stats query failed asin=%s zip=%s: %s", snap.asin, snap.zip_code, exc)
+                n, mu, sigma = 0, None, None
+
+            is_preliminary = n < 5
+            is_outlier     = False
+
+            if not is_preliminary and mu is not None and sigma is not None and sigma > 0:
+                if snap.price > mu + 2 * sigma:
+                    log.warning(
+                        "ANOMALY asin=%s zip=%s price=%.2f mu=%.2f sigma=%.2f — retrying with new proxy",
+                        snap.asin, snap.zip_code, snap.price, mu, sigma,
+                    )
+                    # ── Retry with fresh Bright Data CDP session ─────────────
+                    retry_fetch = await scraper.fetch_one(snap.asin, snap.zip_code, snap.scan_id)
+                    if not retry_fetch.error and snap.zip_code in retry_fetch.html:
+                        retry_snap = await extract_snapshot_from_html(
+                            html=retry_fetch.html,
+                            asin=snap.asin,
+                            zip_code=snap.zip_code,
+                            scan_id=snap.scan_id,
+                            timestamp=snap.timestamp,
+                            verified_ip=retry_fetch.verified_ip,
+                            request_id=retry_fetch.request_id,
+                        )
+                        if retry_snap.price is not None and not retry_snap.error:
+                            if retry_snap.price <= mu + 2 * sigma:
+                                log.info("retry cleared anomaly asin=%s zip=%s new_price=%.2f",
+                                         snap.asin, snap.zip_code, retry_snap.price)
+                                snap = retry_snap
+                            else:
+                                log.warning("retry persists as outlier asin=%s zip=%s price=%.2f",
+                                            snap.asin, snap.zip_code, retry_snap.price)
+                                is_outlier = True
+                        else:
+                            is_outlier = True
+                    else:
+                        log.warning("retry fetch failed asin=%s zip=%s: %s",
+                                    snap.asin, snap.zip_code, retry_fetch.error)
+                        is_outlier = True
+
+            # ── Block confirmed outliers from main SPI index ──────────────────
+            if is_outlier:
+                log.warning("OUTLIER BLOCKED from SPI index asin=%s zip=%s source=scalper_check",
+                            snap.asin, snap.zip_code)
+                try:
+                    await session.run(
+                        CREATE_SNAPSHOT,
+                        zip=snap.zip_code,
+                        asin=snap.asin,
+                        price=snap.price,
+                        offer_type="OUTLIER",
+                        seller_name=snap.seller_name,
+                        eta=snap.eta,
+                        availability=snap.availability,
+                        is_prime=snap.is_prime,
+                        unit_price=snap.unit_price,
+                        warehouse_indicator=snap.warehouse_indicator,
+                        timestamp=snap.timestamp,
+                        scan_id=f"outlier_{snap.scan_id}",
+                    )
+                except Exception as exc:
+                    log.error("outlier write failed asin=%s zip=%s: %s", snap.asin, snap.zip_code, exc)
+                continue
+
+            # ── Write clean (or preliminary) snapshot ─────────────────────────
+            try:
+                if snap.warehouse_indicator:
+                    await session.run(UPSERT_WAREHOUSE, indicator=snap.warehouse_indicator[:120])
+                    await session.run(
+                        LINK_ZIP_TO_WAREHOUSE,
+                        zip=snap.zip_code,
+                        indicator=snap.warehouse_indicator[:120],
+                    )
+                effective_scan_id = f"preliminary_{snap.scan_id}" if is_preliminary else snap.scan_id
+                await session.run(
+                    CREATE_SNAPSHOT,
+                    zip=snap.zip_code,
+                    asin=snap.asin,
+                    price=snap.price,
+                    offer_type=snap.offer_type,
+                    seller_name=snap.seller_name,
+                    eta=snap.eta,
+                    availability=snap.availability,
+                    is_prime=snap.is_prime,
+                    unit_price=snap.unit_price,
+                    warehouse_indicator=snap.warehouse_indicator,
+                    timestamp=snap.timestamp,
+                    scan_id=effective_scan_id,
+                )
+                if is_preliminary:
+                    log.info("preliminary write (n=%d < 5) asin=%s zip=%s", n, snap.asin, snap.zip_code)
+            except Exception as exc:
+                log.error("neo4j write failed asin=%s zip=%s: %s", snap.asin, snap.zip_code, exc)
 
     return snapshots, isolation
 
 
 async def _run_full_scan() -> str:
+    import logging
+    log = logging.getLogger(__name__)
     scan_id = str(uuid.uuid4())
-    # Products scanned serially — Bright Data already enforces human-paced delays
-    # per zip inside fetch_all_zips; parallel product scans would stack those delays
-    # and risk triggering Amazon's cross-session bot detection.
     for product in PRODUCTS:
-        await _scan_product(product.asin, scan_id)
+        try:
+            await _scan_product(product.asin, scan_id)
+        except Exception as exc:
+            log.error("_scan_product unhandled asin=%s scan=%s: %s", product.asin, scan_id, exc)
     return scan_id
 
 

@@ -13,7 +13,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 700m
+          memory: 400m
     depends_on:
       neo4j:
         condition: service_healthy
@@ -31,13 +31,13 @@ services:
     env_file: .env
     environment:
       - NEO4J_AUTH=neo4j/${NEO4J_PASSWORD}
-      - NEO4J_server_memory_heap_initial__size=256m
-      - NEO4J_server_memory_heap_max__size=512m
+      - NEO4J_server_memory_heap_initial__size=128m
+      - NEO4J_server_memory_heap_max__size=256m
       - NEO4J_server_memory_pagecache__size=128m
     deploy:
       resources:
         limits:
-          memory: 800m
+          memory: 700m
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost:7474"]
       interval: 20s

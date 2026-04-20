@@ -35,11 +35,24 @@ _GLM_MODEL = "glm-4.7"  # env override: GLM_MODEL=glm-4-plus
 
 _EXTRACTOR_SYSTEM = """\
 You are a Forensic Data Extractor specializing in e-commerce HTML analysis.
-Your task: extract structured pricing and logistics data from Amazon product page HTML.
+Your task: extract structured pricing, coupon, currency, and logistics data from Amazon product page HTML.
 Rules:
 - Extract ONLY what is explicitly present in the HTML. Never infer or hallucinate values.
-- Prices must be tax-free (pre-tax) floats. Strip currency symbols.
-- If a field is absent or ambiguous, use null.
+- Prices must be tax-free (pre-tax) floats. Strip currency symbols before parsing.
+- If a field is absent or ambiguous, use null. Purity > Dimension: a null is better than a guess.
+- currency: scan for symbols ($, £, €, ¥, S$) or ISO codes (USD, SGD, GBP, EUR, JPY).
+  Default to "USD" if none detected.
+- coupon_check: scan for "Clip coupon", "Apply $X coupon", "Save X%", or any visible discount
+  in the buybox area.
+  - exists: true if any such text is found.
+  - value: numeric amount (dollars if fixed, percentage points if percent). null if ambiguous.
+  - type: "fixed" for "$X off", "percent" for "X% off", "none" if no coupon.
+  - manual_review_needed: true if coupon text is present but value cannot be parsed as a number.
+- effective_price (calculate this yourself, do not leave it to the caller):
+  - type == "fixed":   effective_price = price - coupon_check.value
+  - type == "percent": effective_price = price * (1 - coupon_check.value / 100)
+  - type == "none" or exists == false: effective_price = price
+  - price is null: effective_price = null
 - Respond with ONLY a valid JSON object — no markdown fences, no explanation.
 """
 
@@ -47,16 +60,24 @@ _EXTRACTOR_PROMPT = """\
 Extract the following fields from this Amazon product page HTML and return as JSON:
 
 {{
-  "price": <float | null>,                  // buybox price, tax-free
-  "is_1p": <bool | null>,                   // true if "Sold by Amazon.com" or "Ships from Amazon"
-  "seller_name": <string | null>,           // exact seller name shown in buybox
-  "eta_text": <string | null>,              // full delivery date/window text as shown
-  "eta_hours": <int | null>,                // estimated hours until delivery (best guess from text)
-  "availability": <string | null>,          // e.g. "In Stock", "Only 3 left", "Currently unavailable"
-  "is_prime": <bool | null>,                // true if Prime badge visible on buybox
-  "unit_price": <float | null>,             // unit price if shown (e.g. $0.42/oz)
-  "warehouse_indicator": <string | null>,   // "Order within X hrs Y mins" countdown or FC hint text
-  "delivery_zip_shown": <string | null>     // zip code shown in delivery address line if visible
+  "price": <float | null>,
+  "currency": <string>,
+  "is_1p": <bool | null>,
+  "seller_name": <string | null>,
+  "eta_text": <string | null>,
+  "eta_hours": <int | null>,
+  "availability": <string | null>,
+  "is_prime": <bool | null>,
+  "unit_price": <float | null>,
+  "warehouse_indicator": <string | null>,
+  "delivery_zip_shown": <string | null>,
+  "coupon_check": {{
+    "exists": <bool>,
+    "value": <float | null>,
+    "type": <"fixed" | "percent" | "none">,
+    "manual_review_needed": <bool>
+  }},
+  "effective_price": <float | null>
 }}
 
 HTML:
@@ -88,7 +109,7 @@ async def extract_snapshot_from_html(
         request_id=request_id,
     )
 
-    prompt = _EXTRACTOR_PROMPT.format(html=html)
+    prompt = _EXTRACTOR_PROMPT.format(html=html[:15000])
     client = _get_glm_client()
     model = os.environ.get("GLM_MODEL", _GLM_MODEL)
 
@@ -100,7 +121,7 @@ async def extract_snapshot_from_html(
                 {"role": "user", "content": prompt},
             ],
             temperature=0,
-            max_tokens=512,
+            max_tokens=600,
         )
         raw = response.choices[0].message.content or ""
         # Strip accidental markdown fences
@@ -108,15 +129,24 @@ async def extract_snapshot_from_html(
         raw = re.sub(r"\s*```$", "", raw)
         data: dict = json.loads(raw)
 
-        snap.price = _safe_float(data.get("price"))
-        snap.offer_type = "1P" if data.get("is_1p") else ("3P" if data.get("is_1p") is False else "unknown")
-        snap.seller_name = data.get("seller_name") or ""
-        snap.eta = data.get("eta_text") or ""
-        snap.eta_hours = _safe_int(data.get("eta_hours"))
-        snap.availability = data.get("availability") or ""
-        snap.is_prime = bool(data.get("is_prime"))
-        snap.unit_price = _safe_float(data.get("unit_price"))
+        snap.price               = _safe_float(data.get("price"))
+        snap.offer_type          = "1P" if data.get("is_1p") else ("3P" if data.get("is_1p") is False else "unknown")
+        snap.seller_name         = data.get("seller_name") or ""
+        snap.eta                 = data.get("eta_text") or ""
+        snap.eta_hours           = _safe_int(data.get("eta_hours"))
+        snap.availability        = data.get("availability") or ""
+        snap.is_prime            = bool(data.get("is_prime"))
+        snap.unit_price          = _safe_float(data.get("unit_price"))
         snap.warehouse_indicator = data.get("warehouse_indicator") or ""
+        snap.currency            = data.get("currency") or "USD"
+        snap.effective_price     = _safe_float(data.get("effective_price"))
+        coupon_raw               = data.get("coupon_check") or {}
+        snap.coupon_check        = {
+            "exists":               bool(coupon_raw.get("exists", False)),
+            "value":                _safe_float(coupon_raw.get("value")),
+            "type":                 coupon_raw.get("type", "none"),
+            "manual_review_needed": bool(coupon_raw.get("manual_review_needed", False)),
+        }
 
     except json.JSONDecodeError as exc:
         snap.error = f"glm_parse_error: {exc}"

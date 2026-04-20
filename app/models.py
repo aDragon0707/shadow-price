@@ -150,3 +150,15 @@ RETURN p.name AS product,
        round(((s1.price - s2.price) / s2.price) * 100, 2) AS spi_pct
 ORDER BY p.name, ts
 """
+
+# 2σ anomaly detection: sliding window of last 30 days per ASIN+zip
+# Returns count, mean, stdev — caller decides cold-start (count < 5) vs live check
+PRICE_HISTORY_STATS = """
+MATCH (z:ZipCode {zip: $zip})-[:HAS_SNAPSHOT]->(s:PriceSnapshot)-[:FOR_PRODUCT]->(p:Product {asin: $asin})
+WHERE s.offer_type = '1P'
+  AND s.price IS NOT NULL
+  AND s.timestamp >= datetime() - duration('P30D')
+RETURN count(s.price)      AS n,
+       avg(s.price)        AS mu,
+       stdev(s.price)      AS sigma
+"""
