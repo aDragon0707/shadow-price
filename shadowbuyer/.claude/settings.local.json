@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(reg query *)",
+      "Bash(curl -x http://brd-customer-hl_3c22c9c5-zone-shadowbuyer_res:s2d4r8vnzdxl@brd.superproxy.io:33335 https://geo.brdtest.com/mygeo.json)",
+      "Bash(curl *)",
+      "Bash(python -c \"import sys,json; d=json.load\\(sys.stdin\\); print\\(f'ip={d.get\\(\\\\\"ip\\\\\"\\)} city={d.get\\(\\\\\"city\\\\\"\\)} zip={d.get\\(\\\\\"zip\\\\\"\\)} state={d.get\\(\\\\\"state\\\\\"\\)}'\\)\")",
+      "Bash(python -c \"from main import _build_proxy_dict; print\\(_build_proxy_dict\\('94027', 'scan20260424T132930HIGH'\\)\\)\")",
+      "Bash(python *)",
+      "WebSearch",
+      "WebFetch(domain:docs.brightdata.com)",
+      "Read(//f/Users/86181/AppData/Local/ms-playwright/**)",
+      "Read(//c/Users/86181/AppData/Local/ms-playwright/chromium-1208/**)",
+      "Bash(wmic process *)"
+    ]
+  }
+}

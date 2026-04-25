@@ -1,0 +1,32 @@
+**/venv/
+**/.venv/
+**/__pycache__/
+**/*.pyc
+**/.DS_Store
+**/.obsidian/workspace.json
+.idea/
+.vscode/
+04_Archive/
+**/data/*.csv
+**/data/*.json
+**/logs/*.log
+.env
+# === ShadowBuyer Project Specific ===
+# 1. 忽略指定的文件夹
+shadowbuyer/_profiles/
+shadowbuyer/00_System_Brain/
+shadowbuyer/02_Log/
+shadowbuyer/03_Decisions/
+
+# 2. 忽略特定的脚本文件
+shadowbuyer/vlm.py
+
+# 3. 忽略 shadowbuyer 目录下的所有调试截图 (png)
+shadowbuyer/*.png
+
+# 4. 忽略 shadowbuyer 目录下的所有数据文件 (csv)
+# 注意：你原本已有 **/data/*.csv，但如果 csv 在 shadowbuyer 根目录，需要下面这一行
+shadowbuyer/*.csv
+
+# 5. (可选建议) 忽略临时生成的 json 结果
+shadowbuyer/mapping_results.json
